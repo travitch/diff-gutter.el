@@ -1,0 +1,45 @@
+This project implements gutter indicators to highlight changes in files.  It is inspired by git-gutter, but attempts to be more flexible with respect to events that trigger updates.
+
+Features:
+- Has a configurable diff backend with a git instantiation
+- Updates are asynchronous with a configurable debounce period
+- Updates can be queued via an API (for either an entire project or a single file)
+- Can be configured to update on save
+- Updates (or requests to update) are only processed once a buffer/window becomes visible
+  - Multiple queued updates for a single file are coalesced; that could be accomplished by just marking a file as /dirty/
+- Like git-gutter, markers are placed in the gutter so that it works for both TTY and GUI frames
+- Markers can be configured to be displayed on the left (default) or the right
+- The mode can be enabled per-buffer (via a hook)
+- Can be configured to check for changes on an idle timer to catch updates outside of emacs
+
+* Usage
+
+#+begin_src emacs-lisp
+(require 'diff-gutter)
+(add-hook 'prog-mode-hook #'diff-gutter-mode)
+
+;; Optional configuration
+(setq diff-gutter-debounce-delay 0.3       ; seconds after the last request
+      diff-gutter-update-on-change t       ; diff (unsaved) buffer contents as you edit
+      diff-gutter-update-on-save t
+      diff-gutter-idle-update-delay 5      ; catch commits/staging done outside emacs
+      diff-gutter-side 'left               ; or 'right
+      diff-gutter-git-revision nil)        ; nil = index; or e.g. "HEAD"
+
+;; Queue updates from other tools, e.g. after magit operations
+(add-hook 'magit-post-refresh-hook #'diff-gutter-request-update-project)
+#+end_src
+
+API for queuing updates (all asynchronous and coalesced; hidden buffers are only marked dirty):
+- ~diff-gutter-request-update~ (buffer)
+- ~diff-gutter-request-update-file~ (file)
+- ~diff-gutter-request-update-directory~ / ~diff-gutter-request-update-project~
+- ~diff-gutter-request-update-all~
+
+Backends are functions in ~diff-gutter-backends~ called as ~(BACKEND 'applicable-p FILE)~ and ~(BACKEND 'diff BUFFER CALLBACK)~; see the docstring.  ~diff-gutter-diff-against~ diffs a buffer against reference contents for backends that can produce the original file.
+
+Run the tests with:
+#+begin_src sh
+make test      # run the ERT suite
+make compile   # byte-compile (warnings are errors)
+#+end_src
