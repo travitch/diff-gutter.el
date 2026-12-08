@@ -24,7 +24,8 @@ Features:
       diff-gutter-update-on-save t
       diff-gutter-idle-update-delay 5      ; catch commits/staging done outside emacs
       diff-gutter-side 'left               ; or 'right
-      diff-gutter-git-revision nil)        ; nil = index; or e.g. "HEAD"
+      diff-gutter-git-revision nil         ; nil = index; or e.g. "HEAD"
+      diff-gutter-git-show-staged t)       ; $ = staged, ? = staged then edited again
 
 ;; Queue updates from other tools, e.g. after magit operations
 (add-hook 'magit-post-refresh-hook #'diff-gutter-request-update-project)

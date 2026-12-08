@@ -56,9 +56,10 @@ The supported commands are:
   `diff' BUFFER CALLBACK
      Asynchronously compute the changes in BUFFER (with respect to
      whatever reference the backend chooses) and call CALLBACK exactly
-     once with a list of `diff-gutter-hunk' objects (nil on failure or
-     if there are no changes).  The helper `diff-gutter-diff-against'
-     can be used to diff a buffer against reference contents.
+     once with a sorted list of non-overlapping `diff-gutter-hunk'
+     objects (nil on failure or if there are no changes).  The helper
+     `diff-gutter-diff-against' can be used to diff a buffer against
+     reference contents.
 
 The first backend that is applicable to a buffer's file is used for
 that buffer."
@@ -108,6 +109,16 @@ Changes take effect the next time `diff-gutter-mode' is enabled."
   "Marker for the line after which lines were deleted."
   :type 'string)
 
+(defcustom diff-gutter-staged-sign "$"
+  "Marker for lines whose changes are staged (and not modified since).
+Only used when `diff-gutter-git-show-staged' is non-nil."
+  :type 'string)
+
+(defcustom diff-gutter-staged-modified-sign "?"
+  "Marker for lines that were staged and then modified again.
+Only used when `diff-gutter-git-show-staged' is non-nil."
+  :type 'string)
+
 (defcustom diff-gutter-diff-program "diff"
   "The diff program, which must support unified output and \"-\" for stdin."
   :type 'string)
@@ -121,6 +132,17 @@ Changes take effect the next time `diff-gutter-mode' is enabled."
 If nil, compare against the index (like \"git diff\").  Otherwise,
 this should be a revision such as \"HEAD\"."
   :type '(choice (const :tag "Index" nil) string))
+
+(defcustom diff-gutter-git-show-staged nil
+  "If non-nil, the git backend also marks staged changes.
+
+Unstaged changes (index vs. buffer) use the usual markers.  Lines
+whose changes are staged (HEAD vs. index) and unmodified since are
+marked with `diff-gutter-staged-sign'; staged lines that were modified
+again are marked with `diff-gutter-staged-modified-sign'.
+
+This is ignored when `diff-gutter-git-revision' is non-nil."
+  :type 'boolean)
 
 (defface diff-gutter-added
   '((((class color)) :foreground "green" :weight bold)
@@ -137,43 +159,129 @@ this should be a revision such as \"HEAD\"."
     (t :weight bold))
   "Face for the deleted marker.")
 
+(defface diff-gutter-staged
+  '((((class color)) :foreground "dodger blue" :weight bold)
+    (t :weight bold))
+  "Face for the staged marker.")
+
+(defface diff-gutter-staged-modified
+  '((((class color)) :foreground "dark orange" :weight bold)
+    (t :weight bold))
+  "Face for the staged-then-modified marker.")
+
 ;;;; Hunks
 
 (cl-defstruct (diff-gutter-hunk (:constructor diff-gutter-hunk-create)
                                 (:copier nil))
   "A contiguous change, in terms of lines of the current buffer.
-TYPE is one of `added', `modified', or `deleted'.  START and END are
-inclusive 1-based line numbers (equal for deletions)."
+TYPE is one of `added', `modified', `deleted', `staged', or
+`staged-modified'.  START and END are inclusive 1-based line numbers
+\(equal for deletions)."
   type start end)
 
 (defconst diff-gutter--hunk-regexp
-  "^@@ -[0-9]+\\(?:,\\([0-9]+\\)\\)? \\+\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
+  "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? \\+\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
   "Regexp matching a unified diff hunk header.")
 
-(defun diff-gutter-parse-unified-diff ()
+(defun diff-gutter--parse-raw-hunks ()
   "Parse the unified diff (with zero context) in the current buffer.
-Return a list of `diff-gutter-hunk' objects in buffer order."
+Return a list of (OLD-START OLD-COUNT NEW-START NEW-COUNT) in order."
   (save-excursion
     (goto-char (point-min))
     (let (hunks)
       (while (re-search-forward diff-gutter--hunk-regexp nil t)
-        (let* ((old-count (if (match-beginning 1)
-                              (string-to-number (match-string 1))
-                            1))
-               (new-start (string-to-number (match-string 2)))
-               (new-count (if (match-beginning 3)
-                              (string-to-number (match-string 3))
-                            1))
-               (type (cond ((zerop old-count) 'added)
-                           ((zerop new-count) 'deleted)
-                           (t 'modified))))
-          (push (diff-gutter-hunk-create
-                 :type type
-                 :start (max 1 new-start)
-                 :end (if (eq type 'deleted)
-                          (max 1 new-start)
-                        (+ new-start new-count -1)))
-                hunks)))
+        (cl-flet ((num (group default)
+                    (if (match-beginning group)
+                        (string-to-number (match-string group))
+                      default)))
+          (push (list (num 1 0) (num 2 1) (num 3 0) (num 4 1)) hunks)))
+      (nreverse hunks))))
+
+(defun diff-gutter--raw-hunk-type (raw)
+  "Return the hunk type (`added', `deleted', `modified') of RAW."
+  (pcase-let ((`(,_ ,old-count ,_ ,new-count) raw))
+    (cond ((zerop old-count) 'added)
+          ((zerop new-count) 'deleted)
+          (t 'modified))))
+
+(defun diff-gutter--raw-hunk-new-lines (raw)
+  "Return (START . END), the new-side lines marked for RAW.
+Deletions are marked on the line after which lines were deleted."
+  (pcase-let ((`(,_ ,_ ,new-start ,new-count) raw))
+    (if (zerop new-count)
+        (cons (max 1 new-start) (max 1 new-start))
+      (cons new-start (+ new-start new-count -1)))))
+
+(defun diff-gutter-parse-unified-diff ()
+  "Parse the unified diff (with zero context) in the current buffer.
+Return a list of `diff-gutter-hunk' objects in buffer order."
+  (mapcar (lambda (raw)
+            (let ((lines (diff-gutter--raw-hunk-new-lines raw)))
+              (diff-gutter-hunk-create :type (diff-gutter--raw-hunk-type raw)
+                                       :start (car lines)
+                                       :end (cdr lines))))
+          (diff-gutter--parse-raw-hunks)))
+
+(defconst diff-gutter--type-priority
+  '((staged . 1) (added . 2) (modified . 2) (deleted . 2) (staged-modified . 3))
+  "Which marker wins when several apply to the same line (higher wins).")
+
+(defun diff-gutter--combine-staged (unstaged staged)
+  "Combine UNSTAGED and STAGED raw hunks into a list of hunks.
+
+UNSTAGED are raw hunks (see `diff-gutter--parse-raw-hunks') from the
+index to the buffer; STAGED are raw hunks from HEAD to the index.
+Staged index lines are mapped into buffer lines through UNSTAGED.  A
+staged line that falls inside an unstaged change marks that whole
+change as `staged-modified'; otherwise it is marked `staged'.
+Unstaged changes take precedence over `staged' markers."
+  (let ((lines (make-hash-table)))
+    (cl-labels ((mark (line type)
+                  (let ((old (gethash line lines)))
+                    (when (or (null old)
+                              (> (alist-get type diff-gutter--type-priority)
+                                 (alist-get old diff-gutter--type-priority)))
+                      (puthash line type lines))))
+                (mark-raw (raw type)
+                  (let ((range (diff-gutter--raw-hunk-new-lines raw)))
+                    (cl-loop for l from (car range) to (cdr range)
+                             do (mark l type)))))
+      (dolist (raw unstaged)
+        (mark-raw raw (diff-gutter--raw-hunk-type raw)))
+      ;; Walk the staged index lines in increasing order alongside the
+      ;; unstaged hunks, tracking the index->buffer line offset.
+      (let ((rest unstaged)
+            (delta 0))
+        (dolist (raw staged)
+          (pcase-let* ((`(,_ ,_ ,start ,count) raw)
+                       ;; A staged deletion is marked at the index line
+                       ;; it follows (line 0 means the top of the file).
+                       (index-lines (if (zerop count)
+                                        (list start)
+                                      (number-sequence start (+ start count -1)))))
+            (dolist (i index-lines)
+              ;; Skip unstaged hunks entirely before index line I.
+              (while (and rest
+                          (pcase-let ((`(,os ,oc ,_ ,_) (car rest)))
+                            (if (zerop oc) (< os i) (< (+ os oc -1) i))))
+                (pcase-let ((`(,_ ,oc ,_ ,nc) (pop rest)))
+                  (setq delta (+ delta (- nc oc)))))
+              (pcase-let ((`(,os ,oc ,_ ,_) (car rest)))
+                (if (and rest (> oc 0) (<= os i))
+                    ;; The staged line was changed again in the buffer.
+                    (mark-raw (car rest) 'staged-modified)
+                  (mark (max 1 (+ i delta)) 'staged))))))))
+    ;; Collapse runs of identically-marked lines into hunks.
+    (let (hunks)
+      (dolist (line (sort (hash-table-keys lines) #'<))
+        (let ((type (gethash line lines))
+              (prev (car hunks)))
+          (if (and prev
+                   (eq type (diff-gutter-hunk-type prev))
+                   (= line (1+ (diff-gutter-hunk-end prev))))
+              (setf (diff-gutter-hunk-end prev) line)
+            (push (diff-gutter-hunk-create :type type :start line :end line)
+                  hunks))))
       (nreverse hunks))))
 
 ;;;; Buffer-local state
@@ -207,7 +315,10 @@ Results from a diff are discarded unless they carry this token.")
   (pcase type
     ('added (propertize diff-gutter-added-sign 'face 'diff-gutter-added))
     ('modified (propertize diff-gutter-modified-sign 'face 'diff-gutter-modified))
-    ('deleted (propertize diff-gutter-deleted-sign 'face 'diff-gutter-deleted))))
+    ('deleted (propertize diff-gutter-deleted-sign 'face 'diff-gutter-deleted))
+    ('staged (propertize diff-gutter-staged-sign 'face 'diff-gutter-staged))
+    ('staged-modified (propertize diff-gutter-staged-modified-sign
+                                  'face 'diff-gutter-staged-modified))))
 
 (defun diff-gutter--clear-overlays ()
   "Remove all markers from the current buffer."
@@ -255,7 +366,11 @@ Results from a diff are discarded unless they carry this token.")
   (max 1
        (string-width diff-gutter-added-sign)
        (string-width diff-gutter-modified-sign)
-       (string-width diff-gutter-deleted-sign)))
+       (string-width diff-gutter-deleted-sign)
+       (if diff-gutter-git-show-staged
+           (max (string-width diff-gutter-staged-sign)
+                (string-width diff-gutter-staged-modified-sign))
+         0)))
 
 (defun diff-gutter--refresh-window-margins ()
   "Apply the buffer's margin widths to all windows displaying it."
@@ -514,13 +629,14 @@ buffers visiting files are supported."
   "Return non-nil if PROC has terminated."
   (memq (process-status proc) '(exit signal)))
 
-(defun diff-gutter-diff-against (buffer base callback)
+(defun diff-gutter-diff-against (buffer base callback &optional raw)
   "Diff the contents of BUFFER against the contents of buffer BASE.
 
 BASE should hold the raw (undecoded) bytes of the reference version.
 Asynchronously call CALLBACK with the resulting list of
-`diff-gutter-hunk' objects (nil on error).  BASE is not killed.  This
-is intended for use by backends."
+`diff-gutter-hunk' objects (nil on error).  If RAW is non-nil, CALLBACK
+instead receives a list of (OLD-START OLD-COUNT NEW-START NEW-COUNT).
+BASE is not killed.  This is intended for use by backends."
   (let* ((default-directory (buffer-local-value 'default-directory buffer))
          (coding (or (buffer-local-value 'buffer-file-coding-system buffer)
                      'utf-8-unix))
@@ -551,7 +667,9 @@ is intended for use by backends."
                                   (<= (process-exit-status proc) 1)
                                   (buffer-live-p out)
                                   (with-current-buffer out
-                                    (diff-gutter-parse-unified-diff)))))
+                                    (if raw
+                                        (diff-gutter--parse-raw-hunks)
+                                      (diff-gutter-parse-unified-diff))))))
                         (when (buffer-live-p out) (kill-buffer out))
                         (ignore-errors (delete-file tmp))
                         (funcall callback hunks)))))))
@@ -570,54 +688,112 @@ is intended for use by backends."
 
 ;;;; Git backend
 
+(defun diff-gutter--git-run (args callback)
+  "Asynchronously run git with ARGS in `default-directory'.
+Call CALLBACK exactly once with a buffer holding git's raw output if it
+succeeded, or nil otherwise.  The buffer is killed after CALLBACK
+returns."
+  (let ((out (generate-new-buffer " *diff-gutter-git*"))
+        (err (generate-new-buffer " *diff-gutter-git-stderr*")))
+    (cl-flet ((cleanup ()
+                (when (buffer-live-p out) (kill-buffer out))
+                (when (buffer-live-p err)
+                  (when-let* ((errproc (get-buffer-process err)))
+                    (delete-process errproc))
+                  (kill-buffer err))))
+      (condition-case e
+          (make-process
+           :name "diff-gutter-git"
+           :buffer out
+           :stderr err
+           :command (append (list diff-gutter-git-program "--no-pager"
+                                  "--literal-pathspecs")
+                            args)
+           :coding 'binary
+           :connection-type 'pipe
+           :noquery t
+           :file-handler t
+           :sentinel
+           (lambda (proc _event)
+             (when (diff-gutter--process-done-p proc)
+               (unwind-protect
+                   (funcall callback
+                            (and (eq (process-status proc) 'exit)
+                                 (zerop (process-exit-status proc))
+                                 (buffer-live-p out)
+                                 out))
+                 (cleanup)))))
+        (error
+         (cleanup)
+         (message "diff-gutter: git failed: %s" (error-message-string e))
+         (funcall callback nil)
+         nil)))))
+
 (defun diff-gutter--git-diff (buffer callback)
-  "Diff BUFFER against git and call CALLBACK with the hunks."
+  "Diff BUFFER against `diff-gutter-git-revision' and call CALLBACK."
   (let* ((file (buffer-file-name buffer))
+         (default-directory (file-name-directory file)))
+    (diff-gutter--git-run
+     (list "show" (concat (or diff-gutter-git-revision "")
+                          ":./" (file-name-nondirectory file)))
+     (lambda (out)
+       (if (and out (buffer-live-p buffer))
+           (diff-gutter-diff-against buffer out callback)
+         ;; Untracked file, not in the revision, etc.
+         (funcall callback nil))))))
+
+(defun diff-gutter--git-diff-staged (buffer callback)
+  "Diff BUFFER, marking both unstaged and staged changes.
+Runs the index-vs-buffer and HEAD-vs-index diffs in parallel and calls
+CALLBACK with the combined hunks once both finish."
+  (let* ((file (buffer-file-name buffer))
+         (name (file-name-nondirectory file))
          (default-directory (file-name-directory file))
-         (object (concat (or diff-gutter-git-revision "")
-                         ":./" (file-name-nondirectory file)))
-         (out (generate-new-buffer " *diff-gutter-git*"))
-         (err (generate-new-buffer " *diff-gutter-git-stderr*")))
-    (condition-case e
-        (make-process
-         :name "diff-gutter-git"
-         :buffer out
-         :stderr err
-         :command (list diff-gutter-git-program "--no-pager" "show" object)
-         :coding 'binary
-         :connection-type 'pipe
-         :noquery t
-         :file-handler t
-         :sentinel
-         (lambda (proc _event)
-           (when (diff-gutter--process-done-p proc)
-             (unwind-protect
-                 (if (and (eq (process-status proc) 'exit)
-                          (zerop (process-exit-status proc))
-                          (buffer-live-p buffer))
-                     (diff-gutter-diff-against buffer out callback)
-                   ;; Untracked file, not in the revision, etc.
-                   (funcall callback nil))
-               (when (buffer-live-p out) (kill-buffer out))
-               (when (buffer-live-p err)
-                 (let ((errproc (get-buffer-process err)))
-                   (when errproc (delete-process errproc)))
-                 (kill-buffer err))))))
-      (error
-       (kill-buffer out)
-       (kill-buffer err)
-       (message "diff-gutter: git failed: %s" (error-message-string e))
-       (funcall callback nil)
-       nil))))
+         (pending 2)
+         (failed nil)
+         unstaged staged)
+    (cl-flet ((finish ()
+                (when (zerop (cl-decf pending))
+                  (funcall callback
+                           (unless failed
+                             (diff-gutter--combine-staged unstaged staged))))))
+      ;; Index vs. buffer (unstaged changes).
+      (diff-gutter--git-run
+       (list "show" (concat ":./" name))
+       (lambda (out)
+         (if (and out (buffer-live-p buffer))
+             (diff-gutter-diff-against buffer out
+                                       (lambda (raw)
+                                         (setq unstaged raw)
+                                         (finish))
+                                       'raw)
+           ;; Not in the index (e.g., untracked): show nothing.
+           (setq failed t)
+           (finish))))
+      ;; HEAD vs. index (staged changes).
+      (diff-gutter--git-run
+       (list "diff" "--cached" "--no-color" "--no-ext-diff" "--no-textconv"
+             "-U0" "--" (concat "./" name))
+       (lambda (out)
+         (if out
+             (setq staged (with-current-buffer out
+                            (diff-gutter--parse-raw-hunks)))
+           (setq failed t))
+         (finish))))))
 
 ;;;###autoload
 (defun diff-gutter-git-backend (command &rest args)
   "The git backend for `diff-gutter-backends'.
 See that variable for the meaning of COMMAND and ARGS.  Buffers are
-compared against `diff-gutter-git-revision'."
+compared against `diff-gutter-git-revision'; see also
+`diff-gutter-git-show-staged'."
   (pcase command
     ('applicable-p (locate-dominating-file (car args) ".git"))
-    ('diff (apply #'diff-gutter--git-diff args))))
+    ('diff (apply (if (and diff-gutter-git-show-staged
+                           (not diff-gutter-git-revision))
+                      #'diff-gutter--git-diff-staged
+                    #'diff-gutter--git-diff)
+                  args))))
 
 (provide 'diff-gutter)
 ;;; diff-gutter.el ends here
