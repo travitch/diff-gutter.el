@@ -133,7 +133,7 @@ If nil, compare against the index (like \"git diff\").  Otherwise,
 this should be a revision such as \"HEAD\"."
   :type '(choice (const :tag "Index" nil) string))
 
-(defcustom diff-gutter-git-show-staged nil
+(defcustom diff-gutter-git-show-staged t
   "If non-nil, the git backend also marks staged changes.
 
 Unstaged changes (index vs. buffer) use the usual markers.  Lines
