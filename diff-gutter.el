@@ -1,7 +1,7 @@
 ;;; diff-gutter.el --- Asynchronous gutter indicators for changed lines -*- lexical-binding: t; -*-
 
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1"))
+;; Package-Requires: ((emacs "30.1") (quicksand "0.1.0"))
 ;; Keywords: vc, convenience
 
 ;; This file is not part of GNU Emacs.
@@ -19,7 +19,7 @@
 ;;   after a configurable debounce period.  Multiple requests are
 ;;   coalesced, and at most one diff process runs per buffer.
 ;; - Diffs are computed asynchronously by a pluggable backend.  A git
-;;   backend is provided.
+;;   backend is provided; it runs git in a sandbox (see quicksand.el).
 ;;
 ;; Enable it per buffer via a hook:
 ;;
@@ -36,6 +36,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'quicksand-run)
 
 (defgroup diff-gutter nil
   "Asynchronous gutter indicators for changed lines."
@@ -688,12 +689,99 @@ BASE is not killed.  This is intended for use by backends."
 
 ;;;; Git backend
 
-(defun diff-gutter--git-run (args callback)
-  "Asynchronously run git with ARGS in `default-directory'.
-Call CALLBACK exactly once with a buffer holding git's raw output if it
-succeeded, or nil otherwise.  The buffer is killed after CALLBACK
-returns."
-  (let ((out (generate-new-buffer " *diff-gutter-git*"))
+;; Git only computes here: it reads the repository, which may be
+;; untrusted, and writes what it finds to its standard output.
+(quicksand-define-profile 'diff-gutter-git
+  :base 'minimal
+  :read '(system program "/etc/gitconfig"
+                 ;; For safe.directory.  Not all of the directory, which
+                 ;; can have credentials.
+                 "~/.gitconfig"
+                 (env "XDG_CONFIG_HOME" "~/.config"
+                      "git/config" "git/attributes"))
+  :environment '("HOME" "XDG_CONFIG_HOME" "LANG=C.UTF-8"
+                 "GIT_OPTIONAL_LOCKS=0" "GIT_NO_LAZY_FETCH=1")
+  ;; Git opens /dev/null for reading and writing when it starts, and ends
+  ;; if it cannot.  This allows opening files that exist for writing, but
+  ;; not creating them; all of the sandbox's file systems are read-only.
+  :bwrap '(:allow ((open (1 no-bits #o3100)) (openat (2 no-bits #o3100)))))
+
+(defun diff-gutter--git-file-lines (file)
+  "Return the non-empty lines of FILE, or nil if it cannot be read."
+  (when (and (file-regular-p file) (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (split-string (buffer-string) "[\r\n]+" t))))
+
+(defun diff-gutter--git-object-directories (objects &optional depth)
+  "Return the directory OBJECTS and the alternates it borrows from.
+DEPTH is the number of alternates followed to get there; like git, stop
+after a few."
+  (cons objects
+        (when (< (or depth 0) 5)
+          (cl-loop for line in (diff-gutter--git-file-lines
+                                (expand-file-name "info/alternates" objects))
+                   unless (string-prefix-p "#" line)
+                   append (diff-gutter--git-object-directories
+                           (expand-file-name line objects)
+                           (1+ (or depth 0)))))))
+
+(defun diff-gutter--git-metadata-paths (root)
+  "Return the files and directories with the git metadata for ROOT.
+ROOT is the top directory of a working tree.  Its .git may be a file that
+refers to a directory elsewhere, for linked worktrees and submodules, and
+objects may be borrowed from other repositories.  As the repository says
+where these are, leave out any that would expose the home directory."
+  (let* ((dot-git (expand-file-name ".git" root))
+         (git-dir (if (file-directory-p dot-git)
+                      dot-git
+                    (when-let* ((line (car (diff-gutter--git-file-lines dot-git)))
+                                ((string-prefix-p "gitdir: " line)))
+                      (expand-file-name (substring line (length "gitdir: "))
+                                        root))))
+         (common (and git-dir
+                      (expand-file-name
+                       (or (car (diff-gutter--git-file-lines
+                                 (expand-file-name "commondir" git-dir)))
+                           ".")
+                       git-dir)))
+         (paths (and git-dir
+                     (append (list dot-git git-dir common)
+                             (diff-gutter--git-object-directories
+                              (expand-file-name "objects" common))))))
+    (cl-remove-if (lambda (path) (file-in-directory-p "~" path))
+                  (delete-dups (mapcar #'directory-file-name paths)))))
+
+(defun diff-gutter--git-run-sandboxed (command root callback)
+  "Run the git COMMAND in the directory ROOT, in a sandbox.
+Git sees only the metadata of the repository, not the working tree.
+CALLBACK is as for `diff-gutter--git-run'."
+  (condition-case e
+      (quicksand-run
+       'diff-gutter-git
+       ;; The sandbox has no PATH.
+       (cons (or (executable-find (car command))
+                 (error "Program `%s' not found" (car command)))
+             (cdr command))
+       (lambda (status output _errors)
+         (if (eql status 0)
+             (with-temp-buffer
+               (set-buffer-multibyte nil)
+               (insert output)
+               (funcall callback (current-buffer)))
+           (funcall callback nil)))
+       :read (diff-gutter--git-metadata-paths root)
+       :directory root)
+    (error
+     (message "diff-gutter: git failed: %s" (error-message-string e))
+     (funcall callback nil)
+     nil)))
+
+(defun diff-gutter--git-run-remote (command root callback)
+  "Run the git COMMAND in the remote directory ROOT, without a sandbox.
+CALLBACK is as for `diff-gutter--git-run'."
+  (let ((default-directory root)
+        (out (generate-new-buffer " *diff-gutter-git*"))
         (err (generate-new-buffer " *diff-gutter-git-stderr*")))
     (cl-flet ((cleanup ()
                 (when (buffer-live-p out) (kill-buffer out))
@@ -706,9 +794,7 @@ returns."
            :name "diff-gutter-git"
            :buffer out
            :stderr err
-           :command (append (list diff-gutter-git-program "--no-pager"
-                                  "--literal-pathspecs")
-                            args)
+           :command command
            :coding 'binary
            :connection-type 'pipe
            :noquery t
@@ -729,13 +815,42 @@ returns."
          (funcall callback nil)
          nil)))))
 
+(defun diff-gutter--git-run (args root callback)
+  "Asynchronously run git with ARGS in ROOT, the top of a working tree.
+Call CALLBACK exactly once with a buffer holding git's raw output if it
+succeeded, or nil otherwise.  The buffer is killed after CALLBACK
+returns.
+
+Git runs in a sandbox, by the profile `diff-gutter-git', unless ROOT is
+on a remote host: sandboxes are only for programs on this one."
+  (funcall (if (file-remote-p root)
+               #'diff-gutter--git-run-remote
+             #'diff-gutter--git-run-sandboxed)
+           (append (list diff-gutter-git-program "--no-pager"
+                         "--literal-pathspecs")
+                   args)
+           root callback))
+
+(defun diff-gutter--git-locate (file)
+  "Return (ROOT . NAME) for FILE, or nil if it is not in a working tree.
+ROOT is the top directory of the working tree, and NAME the name of FILE
+relative to it.  Symbolic links to directories are resolved, as git does,
+but FILE itself may be one."
+  (let ((directory (file-truename (file-name-directory file))))
+    (when-let* ((root (locate-dominating-file directory ".git")))
+      (setq root (expand-file-name root))
+      (cons root (file-relative-name
+                  (expand-file-name (file-name-nondirectory file) directory)
+                  root)))))
+
 (defun diff-gutter--git-diff (buffer callback)
   "Diff BUFFER against `diff-gutter-git-revision' and call CALLBACK."
-  (let* ((file (buffer-file-name buffer))
-         (default-directory (file-name-directory file)))
+  (pcase-let ((`(,root . ,name)
+               (diff-gutter--git-locate (buffer-file-name buffer))))
     (diff-gutter--git-run
-     (list "show" (concat (or diff-gutter-git-revision "")
-                          ":./" (file-name-nondirectory file)))
+     (list "show" "--no-textconv"
+           (concat (or diff-gutter-git-revision "") ":./" name))
+     root
      (lambda (out)
        (if (and out (buffer-live-p buffer))
            (diff-gutter-diff-against buffer out callback)
@@ -746,12 +861,12 @@ returns."
   "Diff BUFFER, marking both unstaged and staged changes.
 Runs the index-vs-buffer and HEAD-vs-index diffs in parallel and calls
 CALLBACK with the combined hunks once both finish."
-  (let* ((file (buffer-file-name buffer))
-         (name (file-name-nondirectory file))
-         (default-directory (file-name-directory file))
-         (pending 2)
-         (failed nil)
-         unstaged staged)
+  (pcase-let ((`(,root . ,name)
+               (diff-gutter--git-locate (buffer-file-name buffer)))
+              (pending 2)
+              (failed nil)
+              (unstaged nil)
+              (staged nil))
     (cl-flet ((finish ()
                 (when (zerop (cl-decf pending))
                   (funcall callback
@@ -759,7 +874,8 @@ CALLBACK with the combined hunks once both finish."
                              (diff-gutter--combine-staged unstaged staged))))))
       ;; Index vs. buffer (unstaged changes).
       (diff-gutter--git-run
-       (list "show" (concat ":./" name))
+       (list "show" "--no-textconv" (concat ":./" name))
+       root
        (lambda (out)
          (if (and out (buffer-live-p buffer))
              (diff-gutter-diff-against buffer out
@@ -774,6 +890,7 @@ CALLBACK with the combined hunks once both finish."
       (diff-gutter--git-run
        (list "diff" "--cached" "--no-color" "--no-ext-diff" "--no-textconv"
              "-U0" "--" (concat "./" name))
+       root
        (lambda (out)
          (if out
              (setq staged (with-current-buffer out
@@ -786,9 +903,10 @@ CALLBACK with the combined hunks once both finish."
   "The git backend for `diff-gutter-backends'.
 See that variable for the meaning of COMMAND and ARGS.  Buffers are
 compared against `diff-gutter-git-revision'; see also
-`diff-gutter-git-show-staged'."
+`diff-gutter-git-show-staged'.  Git runs in a sandbox, by the profile
+`diff-gutter-git'; it can be changed in `quicksand-profiles'."
   (pcase command
-    ('applicable-p (locate-dominating-file (car args) ".git"))
+    ('applicable-p (diff-gutter--git-locate (car args)))
     ('diff (apply (if (and diff-gutter-git-show-staged
                            (not diff-gutter-git-revision))
                       #'diff-gutter--git-diff-staged

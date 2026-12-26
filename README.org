@@ -11,6 +11,7 @@ Features:
 - Markers can be configured to be displayed on the left (default) or the right
 - The mode can be enabled per-buffer (via a hook)
 - Can be configured to check for changes on an idle timer to catch updates outside of emacs
+- Runs git in a sandbox, see [[#sandbox][below]]
 
 * Usage
 
@@ -38,6 +39,28 @@ API for queuing updates (all asynchronous and coalesced; hidden buffers are only
 - ~diff-gutter-request-update-all~
 
 Backends are functions in ~diff-gutter-backends~ called as ~(BACKEND 'applicable-p FILE)~ and ~(BACKEND 'diff BUFFER CALLBACK)~; see the docstring.  ~diff-gutter-diff-against~ diffs a buffer against reference contents for backends that can produce the original file.
+
+* Sandbox
+:PROPERTIES:
+:CUSTOM_ID: sandbox
+:END:
+
+The git backend runs git with [[https://github.com/travitch/quicksand.el][quicksand]], which must be installed (it needs Emacs 30.1, and bubblewrap on Linux).  Git can read the repository's metadata (including that of linked worktrees, submodules and alternates), its own configuration, and the system's programs and libraries.  It cannot see the working tree, write files, use the network, or start other programs.
+
+=M-x quicksand-describe-profile RET diff-gutter-git= shows the details.  To change them, e.g., if your git configuration includes other files:
+
+#+begin_src emacs-lisp
+(setq quicksand-profiles '((diff-gutter-git :read ("~/dotfiles/git"))))
+#+end_src
+
+Limitations:
+- For remote (TRAMP) files, git runs on the remote host /without/ a sandbox
+- Only git is sandboxed; the =diff= program, which compares its output to the buffer, is not
+- In partial clones, git cannot fetch missing objects, so files that need them have no markers
+
+* Development
+
+The Makefile clones quicksand from GitHub into =.deps/= when it is first needed; =make update-deps= updates it.  To use another copy, set =QUICKSAND=, e.g., =make test QUICKSAND=../quicksand.el=.
 
 Run the tests with:
 #+begin_src sh

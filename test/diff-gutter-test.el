@@ -223,4 +223,91 @@
               (should (null diff-gutter--hunks))))
         (kill-buffer buf)))))
 
+;;;; Sandbox
+
+(defun diff-gutter-test--check-staged (file)
+  "Stage a change to line 2 of FILE, change line 5, and check the markers."
+  (with-temp-file file (insert "1\ntwo\n3\n4\n5\n6\n"))
+  (diff-gutter-test--git "-C" (file-name-directory (expand-file-name file))
+                         "add" (file-name-nondirectory file))
+  (with-temp-file file (insert "1\ntwo\n3\n4\nfive\n6\n"))
+  (let* ((diff-gutter-debounce-delay 0.01)
+         (buf (diff-gutter-test--hunks-for file)))
+    (unwind-protect
+        (should (equal (diff-gutter-test--summary
+                        (buffer-local-value 'diff-gutter--hunks buf))
+                       '((staged 2 2) (modified 5 5))))
+      (kill-buffer buf))))
+
+(ert-deftest diff-gutter-test-git-subdirectory ()
+  (skip-unless (and (executable-find "git") (executable-find "diff")))
+  (diff-gutter-test--with-repo
+    (make-directory "a b/c" t)
+    (copy-file "f.txt" "a b/c/\303\251 [x].txt")
+    (diff-gutter-test--git "add" ".")
+    (diff-gutter-test--git "commit" "-q" "-m" "more")
+    (diff-gutter-test--check-staged "a b/c/\303\251 [x].txt")
+    ;; By way of a symbolic link to the directory.
+    (make-symbolic-link "a b/c" "link")
+    (diff-gutter-test--git "reset" "-q" "--hard")
+    (diff-gutter-test--check-staged "link/\303\251 [x].txt")))
+
+(ert-deftest diff-gutter-test-git-metadata-elsewhere ()
+  "Worktrees, alternates and submodules have metadata outside of the tree."
+  (skip-unless (and (executable-find "git") (executable-find "diff")))
+  (diff-gutter-test--with-repo
+    (let ((other (file-name-as-directory
+                  (make-temp-file "diff-gutter-test-other" t))))
+      (unwind-protect
+          (let ((worktree (concat other "worktree"))
+                (shared (concat other "shared"))
+                (super (concat other "super")))
+            (diff-gutter-test--git "worktree" "add" "-q" "-b" "w" worktree)
+            (diff-gutter-test--check-staged (concat worktree "/f.txt"))
+            (diff-gutter-test--git "clone" "-q" "--shared" "." shared)
+            (diff-gutter-test--check-staged (concat shared "/f.txt"))
+            (diff-gutter-test--git "init" "-q" super)
+            (diff-gutter-test--git "-C" super "-c" "protocol.file.allow=always"
+                                   "submodule" "--quiet" "add"
+                                   (expand-file-name default-directory) "sub")
+            (diff-gutter-test--check-staged (concat super "/sub/f.txt")))
+        (delete-directory other t)))))
+
+(ert-deftest diff-gutter-test-git-metadata-paths-home ()
+  "A repository cannot have the home directory exposed."
+  (let* ((root (file-name-as-directory (make-temp-file "diff-gutter-test" t)))
+         (dot-git (concat root ".git")))
+    (unwind-protect
+        (progn
+          (with-temp-file dot-git
+            (insert "gitdir: " (expand-file-name "~") "\n"))
+          (should-not (cl-some (lambda (path) (file-in-directory-p "~" path))
+                               (diff-gutter--git-metadata-paths root)))
+          (should (member dot-git (diff-gutter--git-metadata-paths root))))
+      (delete-directory root t))))
+
+(ert-deftest diff-gutter-test-git-confined ()
+  "Git sees neither the working tree nor the rest of the home directory."
+  (skip-unless (and (executable-find "git")
+                    (eq 'bwrap (quicksand-current-backend))
+                    (executable-find "bwrap")))
+  (diff-gutter-test--with-repo
+    (let ((root (file-truename default-directory)))
+      (cl-flet ((run (&rest args)
+                  (let ((result 'pending))
+                    (diff-gutter--git-run
+                     args root
+                     (lambda (out)
+                       (setq result (and out (with-current-buffer out
+                                               (buffer-string))))))
+                    (should (diff-gutter-test--wait
+                             (lambda () (not (eq result 'pending)))))
+                    result)))
+        (should (equal "1\n2\n3\n4\n5\n6\n" (run "show" ":./f.txt")))
+        ;; The working tree is not there, so its files seem deleted.
+        (should (equal "f.txt\n" (run "ls-files" "--deleted")))
+        ;; Neither writing nor starting programs works.
+        (should-not (run "config" "x.y" "z"))
+        (should-not (run "-c" "alias.x=!true" "x"))))))
+
 ;;; diff-gutter-test.el ends here
